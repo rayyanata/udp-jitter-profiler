@@ -351,8 +351,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--target-port",
         type=int,
-        default=33434,
-        help="Target UDP port for active bloat probe (default: 33434).",
+        default=53,
+        help="Target UDP port for active bloat probe (default: 53).",
     )
     parser.add_argument(
         "--workers",

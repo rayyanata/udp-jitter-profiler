@@ -25,6 +25,16 @@ _PING_TIME_RE = re.compile(r"time[=<]\s*([\d.]+)\s*ms", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
+def _build_dns_query(tx_id: int, qname: str = "one.one.one.one") -> bytes:
+    """Build a minimal standard DNS A-record query packet for UDP RTT probing."""
+    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii") for part in qname.split(".")
+    )
+    question = labels + b"\x00" + struct.pack("!HH", 1, 1)
+    return header + question
+
+
 @dataclass(frozen=True, slots=True)
 class RawSample:
     """Single recorded probe observation for export."""
@@ -151,7 +161,7 @@ def detect_default_gateway() -> str | None:
                 ["route", "print", "0.0.0.0"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=3.0,
                 check=False,
             )
             for line in proc.stdout.splitlines():
@@ -159,6 +169,26 @@ def detect_default_gateway() -> str | None:
                 if len(parts) >= 3 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
                     if _IPV4_RE.fullmatch(parts[2]):
                         return parts[2]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | "
+                    "Sort-Object RouteMetric | Select-Object -First 1).NextHop",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            candidate = proc.stdout.strip()
+            if _IPV4_RE.fullmatch(candidate):
+                return candidate
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -188,7 +218,7 @@ def measure_gateway_p99_ms(
             cmd,
             capture_output=True,
             text=True,
-            timeout=max(3.0, count * timeout_sec + 2.0),
+            timeout=max(5.0, count * timeout_sec + 3.0),
             check=False,
         )
         for seq_idx, match in enumerate(_PING_TIME_RE.finditer(proc.stdout), start=1):
@@ -211,22 +241,23 @@ class BufferbloatProbe:
     def __init__(
         self,
         target_host: str = "1.1.1.1",
-        target_port: int = 33434,
+        target_port: int = 53,
         metrics: SlidingWindowMetrics | None = None,
         probe_rate_hz: float = 50.0,
-        socket_timeout_s: float = 0.018,
+        socket_timeout_s: float = 1.0,
         gateway_host: str | None = None,
         scenario: str = "default",
     ) -> None:
         """Initialize the UDP bufferbloat probe.
 
         Args:
-            target_host: Remote or local UDP echo target IP/hostname.
-            target_port: Target UDP port (default ``33434``).
+            target_host: Remote or local UDP probe target IP/hostname.
+            target_port: Target UDP port (default ``53`` for DNS-over-UDP echo
+                against ``1.1.1.1``, or a custom port for ``LocalUDPEchoServer``).
             metrics: Optional ``SlidingWindowMetrics`` instance for single-phase
                 probing. Created automatically if omitted.
             probe_rate_hz: Probe frequency in Hz (default ``50.0`` -> every 20 ms).
-            socket_timeout_s: Per-probe receive timeout in seconds.
+            socket_timeout_s: Maximum RTT wait window in seconds (default ``1.0``).
             gateway_host: Optional explicit local gateway IP for p99 measurement.
             scenario: Scenario label attached to exported raw samples.
         """
@@ -276,42 +307,19 @@ class BufferbloatProbe:
             for sample in samples
         ]
 
-    def _probe_once(
+    def _record_observation(
         self,
-        sock: socket.socket,
-        seq: int,
         target_metrics: SlidingWindowMetrics,
+        recv_ms: float,
+        seq: int,
+        rtt_ms: float,
         start_wall_s: float,
         is_loaded: bool,
-    ) -> float | None:
-        """Send one UDP timestamp probe and record RTT if a reply arrives."""
-        send_ms = time.perf_counter() * 1000.0
-        payload = struct.pack(_PROBE_FORMAT, seq, send_ms)
-
-        try:
-            sock.send(payload)
-            reply = sock.recv(1024)
-            recv_ms = time.perf_counter() * 1000.0
-            if len(reply) >= _PROBE_SIZE:
-                reply_seq, orig_send_ms = struct.unpack(
-                    _PROBE_FORMAT, reply[:_PROBE_SIZE]
-                )
-                rtt_ms = max(0.0, recv_ms - orig_send_ms)
-                recorded_seq = int(reply_seq)
-            else:
-                rtt_ms = max(0.0, recv_ms - send_ms)
-                recorded_seq = seq
-        except ConnectionRefusedError:
-            # ICMP Port Unreachable still yields a valid round-trip measurement.
-            recv_ms = time.perf_counter() * 1000.0
-            rtt_ms = max(0.0, recv_ms - send_ms)
-            recorded_seq = seq
-        except (TimeoutError, OSError):
-            return None
-
+    ) -> None:
+        """Record a matched probe reply into SlidingWindowMetrics and raw samples."""
         target_metrics.record_packet(
             timestamp_ms=recv_ms,
-            seq=recorded_seq,
+            seq=seq,
             rtt_ms=rtt_ms,
         )
         iat_ms = target_metrics.iat_ms[-1] if target_metrics.iat_ms else 0.0
@@ -328,8 +336,6 @@ class BufferbloatProbe:
         with self._lock:
             self._raw_samples.append(sample)
 
-        return rtt_ms
-
     def _run_probe_phase(
         self,
         duration_sec: float,
@@ -338,32 +344,103 @@ class BufferbloatProbe:
         is_loaded: bool,
         start_seq: int = 1,
     ) -> int:
-        """Run the 50 Hz UDP probe loop for ``duration_sec`` seconds."""
+        """Run an async 50 Hz UDP probe loop for ``duration_sec`` seconds."""
         interval_s = 1.0 / self.probe_rate_hz
         phase_end = time.perf_counter() + duration_sec
-        seq = start_seq
+        use_dns = self.target_port == 53
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(min(self.socket_timeout_s, interval_s * 0.9))
+        sock.settimeout(0.1)
+        pending: dict[int, tuple[int, float]] = {}
+        pending_lock = threading.Lock()
+        phase_done = threading.Event()
+
+        def _receiver() -> None:
+            while not phase_done.is_set() and not self._stop_event.is_set():
+                try:
+                    reply = sock.recv(2048)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+                recv_ms = time.perf_counter() * 1000.0
+                if use_dns and len(reply) >= 2:
+                    tx_id = struct.unpack("!H", reply[:2])[0]
+                    with pending_lock:
+                        entry = pending.pop(tx_id, None)
+                    if entry is not None:
+                        seq_id, send_ms = entry
+                        self._record_observation(
+                            target_metrics=target_metrics,
+                            recv_ms=recv_ms,
+                            seq=seq_id,
+                            rtt_ms=max(0.0, recv_ms - send_ms),
+                            start_wall_s=start_wall_s,
+                            is_loaded=is_loaded,
+                        )
+                elif not use_dns and len(reply) >= _PROBE_SIZE:
+                    reply_seq, orig_send_ms = struct.unpack(
+                        _PROBE_FORMAT, reply[:_PROBE_SIZE]
+                    )
+                    with pending_lock:
+                        pending.pop(int(reply_seq), None)
+                    self._record_observation(
+                        target_metrics=target_metrics,
+                        recv_ms=recv_ms,
+                        seq=int(reply_seq),
+                        rtt_ms=max(0.0, recv_ms - orig_send_ms),
+                        start_wall_s=start_wall_s,
+                        is_loaded=is_loaded,
+                    )
+
+        recv_thread = threading.Thread(
+            target=_receiver,
+            name="BufferbloatProbeReceiver",
+            daemon=True,
+        )
+
+        seq = start_seq
         try:
             sock.connect((self.target_host, self.target_port))
+            recv_thread.start()
             next_tick = time.perf_counter()
             while not self._stop_event.is_set() and time.perf_counter() < phase_end:
-                self._probe_once(
-                    sock=sock,
-                    seq=seq,
-                    target_metrics=target_metrics,
-                    start_wall_s=start_wall_s,
-                    is_loaded=is_loaded,
-                )
+                send_ms = time.perf_counter() * 1000.0
+                if use_dns:
+                    tx_id = seq & 0xFFFF
+                    payload = _build_dns_query(tx_id)
+                    key = tx_id
+                else:
+                    payload = struct.pack(_PROBE_FORMAT, seq, send_ms)
+                    key = seq
+
+                with pending_lock:
+                    # Prune stale inflight entries older than socket_timeout_s.
+                    cutoff_ms = send_ms - (self.socket_timeout_s * 1000.0)
+                    stale = [k for k, (_, ts) in pending.items() if ts < cutoff_ms]
+                    for k in stale:
+                        pending.pop(k, None)
+                    pending[key] = (seq, send_ms)
+
+                try:
+                    sock.send(payload)
+                except OSError:
+                    pass
+
                 seq += 1
                 next_tick += interval_s
                 remaining = next_tick - time.perf_counter()
                 if remaining > 0.0:
                     if self._stop_event.wait(timeout=remaining):
                         break
+
+            # Brief drain window for final in-flight replies.
+            self._stop_event.wait(timeout=min(0.25, self.socket_timeout_s))
         finally:
+            phase_done.set()
             sock.close()
+            recv_thread.join(timeout=1.0)
 
         return seq
 
